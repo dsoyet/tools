@@ -19,9 +19,5 @@ def youtube_transcribe():
     run("youtube_transcribe.py")
 
 
-def sensevoice():
-    run("sensevoice.py")
-
-
 def whisperjav():
     run("whisperjav.py")
