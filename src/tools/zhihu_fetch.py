@@ -11,7 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+import socket
 import sys
 import time
 from urllib.parse import urlsplit
@@ -576,19 +576,24 @@ def main():
     os.environ.setdefault("SE_CACHE_PATH", str(local / "Selenium"))
     from selenium import webdriver
     from selenium.webdriver.firefox.options import Options
+    from selenium.webdriver.firefox.service import Service
     from selenium.common.exceptions import WebDriverException
 
     options = Options()
     if not args.headed:
         options.add_argument("-headless")
     print(f"Firefox profile: {profile}", file=sys.stderr)
-    print("Using a temporary local Firefox profile copy. Close the source browser for a consistent login state.", file=sys.stderr)
-    copied = None
+    print("Using the existing Firefox profile directly. Close any Firefox instance using this profile first.", file=sys.stderr)
+    options.add_argument("--profile")
+    options.add_argument(str(profile))
     driver = None
     try:
-        options.profile = str(profile)
-        copied = Path(options.profile.path).resolve()
-        driver = webdriver.Firefox(options=options)
+        # geckodriver needs an explicit Marionette port for an in-place profile.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            marionette_port = port_socket.getsockname()[1]
+            service = Service(service_args=["--marionette-port", str(marionette_port)])
+        driver = webdriver.Firefox(options=options, service=service)
         driver.set_page_load_timeout(args.timeout + 20)
         data = fetch_question(driver, args.url, qid, aid, args)
         md, js = write_results(data, args.output_dir.expanduser().resolve())
@@ -608,13 +613,6 @@ def main():
             try:
                 driver.quit()
             except WebDriverException:
-                pass
-        # Selenium creates this copy in a temporary folder; never remove the original.
-        if copied is not None and copied != profile.resolve():
-            shutil.rmtree(copied, ignore_errors=True)
-            try:
-                copied.parent.rmdir()
-            except OSError:
                 pass
 
 
