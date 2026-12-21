@@ -256,15 +256,9 @@ class CDP:
                 print(f"Could not disconnect CDP: {exc}", file=sys.stderr)
 
 
-def stop_browser(args):
-    """Explicitly shut down only a confirmed headless CDP browser."""
+def shutdown_browser(cdp, args):
+    """Gracefully shut down an already-confirmed headless CDP browser."""
     from websockets.exceptions import ConnectionClosed
-    version = discover(args.cdp_port)
-    if not version:
-        print("No headless CDP browser is listening on this port.")
-        return
-    ws = require_headless(args, version)
-    cdp = CDP(ws, args.timeout)
     try:
         try:
             cdp.send("Browser.close")
@@ -272,13 +266,24 @@ def stop_browser(args):
             # Chromium may close its transport before the reply is received.
             pass
     finally:
-        cdp.close()
+        # Browser.close handles all targets. Only disconnect the WebSocket here.
+        cdp.close(keep_tab=True)
     name = args.browser_path.name if args.browser_path else "115chrome.exe"
     def exited():
         return discover(args.cdp_port) is None and (os.name != "nt" or not windows_browser_running(name))
     if not wait_for(exited, args.timeout):
         raise FetchError("Headless browser has not exited; wait before opening 115 normally.")
     print("Headless 115 browser closed. You can now open 115 normally.")
+
+
+def stop_browser(args):
+    """Explicitly shut down only a confirmed headless CDP browser."""
+    version = discover(args.cdp_port)
+    if not version:
+        print("No headless CDP browser is listening on this port.")
+        return
+    ws = require_headless(args, version)
+    shutdown_browser(CDP(ws, args.timeout), args)
 
 
 PAGE_INFO = r"""(() => {
@@ -689,7 +694,8 @@ def main():
     parser.add_argument("--max-comments", type=int, default=30, help="Maximum comments (including replies) per question/answer; zero skips comments")
     parser.add_argument("--delay", type=float, default=1.2, help="Minimum interval between API requests in seconds (>=1)")
     parser.add_argument("--timeout", type=float, default=20)
-    parser.add_argument("--keep-tab", action="store_true", help="Keep the collector tab for inspection")
+    parser.add_argument("--keep-browser", action="store_true", help="Keep the headless browser running after collection (default: close)")
+    parser.add_argument("--keep-tab", action="store_true", help="Keep the collector tab and browser for inspection")
     args = parser.parse_args()
     if args.stop_browser and args.url:
         parser.error("--stop-browser does not accept a question URL.")
@@ -734,7 +740,14 @@ def main():
             data["capture"]["warnings"].append(str(exc))
     finally:
         if cdp:
-            cdp.close(keep_tab=args.keep_tab)
+            if args.keep_browser or args.keep_tab:
+                cdp.close(keep_tab=args.keep_tab)
+            else:
+                try:
+                    shutdown_browser(cdp, args)
+                except (FetchError, OSError, WebSocketException, subprocess.SubprocessError) as exc:
+                    print(f"zhihu-fetch: browser shutdown failed: {exc}", file=sys.stderr)
+                    failed = True
     if data is not None:
         try:
             md, js = write_results(data, args.output_dir.expanduser().resolve())
