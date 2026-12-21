@@ -2,7 +2,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["websockets>=15,<17", "markdownify>=0.14"]
 # ///
-"""Collect Zhihu questions, answers and comments through the local 115 browser CDP."""
+"""Collect Zhihu questions, answers and comments through headless 115 browser CDP."""
 
 import argparse
 from datetime import datetime, timezone
@@ -66,7 +66,7 @@ def discover(port):
             or parsed.port != port or parsed.username or parsed.password
             or not parsed.path.startswith("/devtools/browser/")):
         raise FetchError(f"Port {port} is not a local browser CDP endpoint.")
-    return ws
+    return version
 
 
 def wait_for(probe, timeout):
@@ -80,41 +80,92 @@ def wait_for(probe, timeout):
         time.sleep(0.4)
 
 
-def ensure_browser(args):
-    ws = discover(args.cdp_port)
-    if ws:
-        print(f"Reusing existing browser CDP: http://127.0.0.1:{args.cdp_port}", file=sys.stderr)
-        return ws
-    if args.browser_path:
-        exe = args.browser_path.expanduser().resolve()
-    elif os.environ.get("LOCALAPPDATA"):
-        exe = Path(os.environ["LOCALAPPDATA"]) / "115Chrome" / "Application" / "115chrome.exe"
+def require_headless(args, version):
+    """Do not attach to a normal GUI browser, or shut down another browser."""
+    if os.name == "nt":
+        # Some Chromium forks customize their User-Agent. Check the actual CDP
+        # listener's process and launch mode instead of trusting that string.
+        name = (args.browser_path.name if args.browser_path else "115chrome.exe").replace("'", "''")
+        script = r"""
+$owners = @(Get-NetTCPConnection -LocalPort PORT -State Listen -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty OwningProcess -Unique)
+foreach ($owner in $owners) {
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId=$owner"
+    if ($process.Name -ieq 'EXE_NAME') {
+        if ($process.CommandLine -match '(^|[\s"])--headless(?:=new)?(?=$|[\s"])') {
+            'headless'; exit
+        }
+        if ($process.CommandLine) { 'gui'; exit }
+    }
+}
+'unknown'
+""".replace("PORT", str(args.cdp_port)).replace("EXE_NAME", name)
+        try:
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, errors="replace", check=True,
+                timeout=max(10, args.timeout), creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            mode = result.stdout.strip().lower()
+        except (OSError, subprocess.SubprocessError):
+            mode = "unknown"
+        if mode == "gui":
+            raise FetchError("115 is running in normal GUI mode. Exit it normally before using zhihu-fetch.")
+        if mode != "headless":
+            raise FetchError("Cannot confirm that the CDP listener is headless 115. Check the browser and port.")
     else:
-        raise FetchError("115 browser path not found; use --browser-path.")
+        # Explicit executable override can be used for development on other OSes.
+        product = str(version.get("Browser", "")) + " " + str(version.get("User-Agent", ""))
+        if not re.search(r"Headless(?:Chrome|Chromium)", product, re.I):
+            raise FetchError("CDP listener is not a confirmed headless browser.")
+    return version["webSocketDebuggerUrl"]
+
+
+def windows_browser_running(name):
+    result = subprocess.run(
+        ["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"],
+        capture_output=True, text=True, errors="replace", check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    return any(line.lower().startswith(f'"{name.lower()}",') for line in result.stdout.splitlines())
+
+
+def ensure_browser(args):
+    version = discover(args.cdp_port)
+    if version:
+        ws = require_headless(args, version)
+        print(f"Reusing existing headless 115 CDP: http://127.0.0.1:{args.cdp_port}", file=sys.stderr)
+        return ws
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise FetchError("LOCALAPPDATA is required to locate the existing 115 user data.")
+    root = Path(local) / "115Chrome"
+    exe = args.browser_path.expanduser().resolve() if args.browser_path else root / "Application" / "115chrome.exe"
+    data_dir = root / "User Data"
     if not exe.is_file():
         raise FetchError(f"115 browser executable not found: {exe}")
-    if os.name == "nt":
-        result = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {exe.name}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, errors="replace", check=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        if any(line.lower().startswith(f'"{exe.name.lower()}",') for line in result.stdout.splitlines()):
-            ws = wait_for(lambda: discover(args.cdp_port), args.timeout)
-            if ws:
-                return ws
-            raise FetchError("115 is running without CDP. Exit it normally and retry.")
-    print(f"Starting 115 browser: {exe}", file=sys.stderr)
+    if not (data_dir / "Default").is_dir():
+        raise FetchError(f"Existing 115 Default profile not found: {data_dir / 'Default'}")
+    if os.name == "nt" and windows_browser_running(exe.name):
+        version = wait_for(lambda: discover(args.cdp_port), args.timeout)
+        if version:
+            return require_headless(args, version)
+        raise FetchError("115 is already running without the requested CDP port. Exit it normally and retry.")
+    print(f"Starting headless 115 browser: {exe}", file=sys.stderr)
+    print(f"Using existing user data: {data_dir} (Default)", file=sys.stderr)
     kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen([str(exe), f"--remote-debugging-port={args.cdp_port}", "about:blank"], **kwargs)
-    ws = wait_for(lambda: discover(args.cdp_port), args.timeout)
-    if not ws:
-        raise FetchError("115 browser CDP did not become ready. Check its launch configuration.")
-    return ws
+    subprocess.Popen([
+        str(exe), "--headless=new", f"--remote-debugging-port={args.cdp_port}",
+        f"--user-data-dir={data_dir}", "--profile-directory=Default", "about:blank",
+    ], **kwargs)
+    version = wait_for(lambda: discover(args.cdp_port), args.timeout)
+    if not version:
+        raise FetchError("Headless 115 CDP did not become ready. Check its headless support and that the profile is not in use.")
+    return require_headless(args, version)
 
 
 class CDP:
@@ -203,6 +254,31 @@ class CDP:
                 self.ws.close()
             except Exception as exc:
                 print(f"Could not disconnect CDP: {exc}", file=sys.stderr)
+
+
+def stop_browser(args):
+    """Explicitly shut down only a confirmed headless CDP browser."""
+    from websockets.exceptions import ConnectionClosed
+    version = discover(args.cdp_port)
+    if not version:
+        print("No headless CDP browser is listening on this port.")
+        return
+    ws = require_headless(args, version)
+    cdp = CDP(ws, args.timeout)
+    try:
+        try:
+            cdp.send("Browser.close")
+        except ConnectionClosed:
+            # Chromium may close its transport before the reply is received.
+            pass
+    finally:
+        cdp.close()
+    name = args.browser_path.name if args.browser_path else "115chrome.exe"
+    def exited():
+        return discover(args.cdp_port) is None and (os.name != "nt" or not windows_browser_running(name))
+    if not wait_for(exited, args.timeout):
+        raise FetchError("Headless browser has not exited; wait before opening 115 normally.")
+    print("Headless 115 browser closed. You can now open 115 normally.")
 
 
 PAGE_INFO = r"""(() => {
@@ -604,7 +680,8 @@ def write_results(data, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("url", help="Zhihu question ID or question/answer URL")
+    parser.add_argument("url", nargs="?", help="Zhihu question ID or question/answer URL")
+    parser.add_argument("--stop-browser", action="store_true", help="Gracefully close the headless 115 instance")
     parser.add_argument("--cdp-port", type=int, default=9222)
     parser.add_argument("--browser-path", type=Path, help="Override the 115 browser executable")
     parser.add_argument("--output-dir", type=Path, default=Path("data") / "zhihu")
@@ -614,14 +691,25 @@ def main():
     parser.add_argument("--timeout", type=float, default=20)
     parser.add_argument("--keep-tab", action="store_true", help="Keep the collector tab for inspection")
     args = parser.parse_args()
-    try:
-        qid, aid = parse_url(args.url)
-    except ValueError as exc:
-        parser.error(str(exc))
+    if args.stop_browser and args.url:
+        parser.error("--stop-browser does not accept a question URL.")
+    if not args.stop_browser and not args.url:
+        parser.error("A question URL/ID or --stop-browser is required.")
     if not (1 <= args.cdp_port <= 65535 and args.max_answers >= 1 and args.max_comments >= 0
             and args.timeout > 0 and args.delay >= 1):
         parser.error("Invalid limits; --delay must be at least 1 second.")
     from websockets.exceptions import WebSocketException
+    if args.stop_browser:
+        try:
+            stop_browser(args)
+            return 0
+        except (FetchError, OSError, WebSocketException, subprocess.SubprocessError) as exc:
+            print(f"zhihu-fetch: {exc}", file=sys.stderr)
+            return 1
+    try:
+        qid, aid = parse_url(args.url)
+    except ValueError as exc:
+        parser.error(str(exc))
     cdp = None
     data = None
     failed = False
