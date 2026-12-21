@@ -1,25 +1,26 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["selenium>=4.30", "markdownify>=0.14"]
+# dependencies = ["playwright>=1.44,<2", "markdownify>=0.14"]
 # ///
-"""Fetch a Zhihu question or answer using an existing Firefox login."""
+"""Fetch a Zhihu question or answer using the existing 115 browser login via CDP."""
 
 import argparse
-import configparser
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
-import socket
+import subprocess
 import sys
 import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener
 
 
 # Read rendered DOM only. The browser performs all website requests.
 DOM = r"""
-const action = arguments[0], arg = arguments[1], extra = arguments[2];
+([action, arg, extra]) => {
 const ANSWER = ".AnswerItem, [itemprop='suggestedAnswer'], [itemprop='acceptedAnswer'], [itemtype$='/Answer']";
 const COMMENT = ".CommentItemV2, .CommentItem, .ReplyItem, .comment-item, [data-comment-id], [data-testid='comment-item'], [id^='comment-']";
 const PANEL = ".Comments-container, .CommentsV2, .CommentListV2, .CommentList, [class*='CommentList'], [role='dialog']";
@@ -118,7 +119,8 @@ const button = (root, kind) => {
 switch(action) {
 case "blocked":
     return /^(?:知乎[\s-]*|)(?:安全验证|人机验证|验证身份|请登录|登录知乎|访问受限|访问异常|403 Forbidden)/.test(document.title.trim())
-        || all(document, ".SignFlow, .Captcha, .Unhuman").some(visible);
+        || all(document, ".SignFlow, .Captcha, .Unhuman").some(visible)
+        || /您当前请求存在异常|暂时限制本次访问/.test(text(document.body).slice(0, 1000));
 case "question_root": return questionRoot();
 case "question": {
     const root = questionRoot();
@@ -154,7 +156,7 @@ case "answer": {
 }
 case "button": return button(arg,extra);
 case "comment_button": return commentButton(arg);
-case "panels": return panels(arg);
+case "panels": return panels(arg).filter(e => !extra || !extra.includes(e));
 case "comments": {
     const panel = arg;
     return commentRows(panel).map(e => {
@@ -192,10 +194,15 @@ case "scroll": {
     }
 }
 }
+}
 """
 
 
 class FetchError(RuntimeError):
+    pass
+
+
+class AccessRestricted(FetchError):
     pass
 
 
@@ -212,59 +219,85 @@ def parse_url(url):
     return question_id, answer_id
 
 
-def firefox_profile(requested, root=None):
-    """Find the official Firefox profile, without inspecting its cookies."""
-    if root is None:
-        if os.name == "nt":
-            root = Path(os.environ["APPDATA"]) / "Mozilla" / "Firefox"
-        else:
-            root = Path.home() / ".mozilla" / "firefox"
-    root = Path(root)
-    if requested:
-        path = Path(requested).expanduser()
-        if path.is_dir():
-            return path.resolve()
-    config = configparser.ConfigParser(interpolation=None)
-    config.read(root / "profiles.ini", encoding="utf-8-sig")
-    profiles = {}
-    defaults = []
-    for name in config.sections():
-        section = config[name]
-        if not name.startswith("Profile") or not section.get("Path"):
-            continue
-        path = Path(section["Path"])
-        if section.get("IsRelative", "1") == "1":
-            path = root / path
-        if not path.is_dir():
-            continue
-        path = path.resolve()
-        profiles[section.get("Name", name)] = path
-        if section.get("Default") == "1":
-            defaults.append(path)
-    if requested:
-        if requested in profiles:
-            return profiles[requested]
-        raise FetchError(f"Firefox profile not found: {requested}")
-    install_defaults = []
-    for name in config.sections():
-        if name.startswith("Install") and config[name].get("Default"):
-            path = Path(config[name]["Default"])
-            if not path.is_absolute():
-                path = root / path
-            if path.is_dir():
-                install_defaults.append(path.resolve())
-    for candidates in (install_defaults, defaults, list(profiles.values())):
-        unique = list(dict.fromkeys(candidates))
-        if len(unique) == 1:
-            return unique[0]
-        if len(unique) > 1:
-            choices = ", ".join(profiles) or "(give the full profile directory)"
-            raise FetchError(f"Multiple Firefox profiles found; use --profile NAME/PATH. Profiles: {choices}")
-    raise FetchError("No Firefox profile found. Open Firefox, sign in to Zhihu, then retry.")
+def cdp_ready(endpoint):
+    """Check the local DevTools discovery endpoint without using system proxies."""
+    opener = build_opener(ProxyHandler({}))
+    try:
+        with opener.open(endpoint + "/json/version", timeout=1) as response:
+            version = json.load(response)
+    except HTTPError as exc:
+        raise FetchError(f"CDP port is occupied or unavailable (HTTP {exc.code}): {endpoint}") from exc
+    except (URLError, TimeoutError, OSError):
+        return False
+    except ValueError as exc:
+        raise FetchError(f"CDP port did not return a valid discovery response: {endpoint}") from exc
+    if not isinstance(version, dict) or not version.get("webSocketDebuggerUrl"):
+        raise FetchError(f"CDP port did not return a browser WebSocket: {endpoint}")
+    return True
 
 
-def dom(driver, action, arg=None, extra=None):
-    return driver.execute_script(DOM, action, arg, extra)
+def ensure_browser(args):
+    endpoint = f"http://127.0.0.1:{args.cdp_port}"
+    if cdp_ready(endpoint):
+        print(f"Reusing existing browser CDP: {endpoint}", file=sys.stderr)
+        return endpoint
+
+    if args.browser_path:
+        exe = args.browser_path.expanduser()
+    elif os.environ.get("LOCALAPPDATA"):
+        exe = Path(os.environ["LOCALAPPDATA"]) / "115Chrome" / "Application" / "115chrome.exe"
+    else:
+        raise FetchError("115 browser path not found; use --browser-path.")
+
+    if not exe.is_file():
+        raise FetchError(f"115 browser executable not found: {exe}")
+    if os.name == "nt":
+        processes = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {exe.name}", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, errors="replace", check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if any(line.lower().startswith(f'"{exe.name.lower()}",') for line in processes.stdout.splitlines()):
+            # A browser starting concurrently may expose its port shortly.
+            if wait_for(lambda: cdp_ready(endpoint), args.timeout):
+                print(f"Reusing existing browser CDP: {endpoint}", file=sys.stderr)
+                return endpoint
+            raise FetchError(
+                f"115 browser is running without CDP at {endpoint}. "
+                "Exit it normally and restart with --remote-debugging-port or retry."
+            )
+    print(f"Starting 115 browser: {exe}", file=sys.stderr)
+    # Keep the default user data and login. Never terminate an existing browser.
+    kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen([str(exe), f"--remote-debugging-port={args.cdp_port}", "about:blank"], **kwargs)
+    if not wait_for(lambda: cdp_ready(endpoint), args.timeout):
+        raise FetchError(
+            f"115 browser CDP did not become ready at {endpoint}. "
+            "If 115 is already running without CDP, exit it normally and retry."
+        )
+    return endpoint
+
+
+def dom(page, action, arg=None, extra=None):
+    arguments = [action, arg, extra]
+    if action in {"question_root", "answer_root", "button", "comment_button"}:
+        handle = page.evaluate_handle(DOM, arguments)
+        element = handle.as_element()
+        if element is None:
+            handle.dispose()
+        return element
+    if action == "panels":
+        handle = page.evaluate_handle(DOM, arguments)
+        try:
+            return [element for prop in handle.get_properties().values()
+                    if (element := prop.as_element()) is not None]
+        finally:
+            handle.dispose()
+    return page.evaluate(DOM, arguments)
 
 
 def wait_for(get_value, timeout):
@@ -278,35 +311,37 @@ def wait_for(get_value, timeout):
         time.sleep(0.4)
 
 
-def check_access(driver):
+def check_access(page):
     try:
-        parse_url(driver.current_url)
+        parse_url(page.url)
     except ValueError as exc:
-        raise FetchError("Zhihu redirected away from the requested page. Check login/verification in Firefox.") from exc
-    if dom(driver, "blocked"):
-        raise FetchError("Zhihu is showing a login or security verification page. Complete it manually in Firefox and retry.")
+        raise AccessRestricted("Zhihu redirected away from the requested page. Check login/verification in 115 browser.") from exc
+    if dom(page, "blocked"):
+        raise AccessRestricted("Zhihu is showing a login, security verification or access restriction page. Check it manually in 115 browser.")
 
 
-def open_page(driver, url, args):
-    driver.get(url)
+def open_page(page, url, args):
+    response = page.goto(url, wait_until="domcontentloaded", timeout=(args.timeout + 20) * 1000)
+    if response and response.status in {401, 403, 429}:
+        raise AccessRestricted(f"Zhihu denied or restricted access (HTTP {response.status}). Check the page manually in 115 browser.")
     # On a normal page the question header appears after the page is rendered.
     def ready():
-        check_access(driver)
-        return dom(driver, "question")
+        check_access(page)
+        return dom(page, "question")
     question = wait_for(ready, args.timeout)
-    if parse_url(driver.current_url) != parse_url(url):
+    if parse_url(page.url) != parse_url(url):
         raise FetchError("Zhihu redirected to another question or answer.")
     if question is None:
         raise FetchError("Question header not found; the page may be blocked, unavailable, or its layout changed.")
     return question
 
 
-def click(driver, element):
+def click(page, element):
     if element is None:
         return False
     try:
-        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", element)
-        element.click()
+        element.scroll_into_view_if_needed(timeout=5000)
+        element.click(timeout=5000)
         return True
     except Exception as exc:
         # Only real visible browser controls are clicked. Do not use a forced JS click.
@@ -329,13 +364,13 @@ def content_record(record):
     }
 
 
-def collect_answer_ids(driver, args, question):
+def collect_answer_ids(page, args, question):
     ids = {}
     unchanged = 0
     for _ in range(args.max_scrolls + 1):
-        check_access(driver)
+        check_access(page)
         old = len(ids)
-        for answer_id in dom(driver, "answer_ids"):
+        for answer_id in dom(page, "answer_ids"):
             ids.setdefault(answer_id, None)
             if len(ids) >= args.max_answers:
                 return list(ids), "limit_reached"
@@ -345,9 +380,9 @@ def collect_answer_ids(driver, args, question):
             unchanged = 0
         if unchanged >= 3:
             break
-        more = dom(driver, "button", None, "more_answers")
-        if not click(driver, more):
-            dom(driver, "scroll")
+        more = dom(page, "button", None, "more_answers")
+        if not click(page, more):
+            dom(page, "scroll")
         time.sleep(args.delay)
     total = exact_count(question.get("answer_count"))
     if total is None:
@@ -361,7 +396,7 @@ def collect_answer_ids(driver, args, question):
     return list(ids), status
 
 
-def collect_comments(driver, owner, label, args):
+def collect_comments(page, owner, label, args):
     result = {"status": "skipped", "displayed_count": exact_count(label), "items": []}
     if args.max_comments == 0:
         return result
@@ -372,18 +407,18 @@ def collect_comments(driver, owner, label, args):
         result["status"] = "empty"
         return result
 
-    existing = dom(driver, "panels", owner)
+    existing = dom(page, "panels", owner)
     if existing:
         panel = existing[0]
     else:
-        before = {e.id for e in dom(driver, "panels")}
-        if not click(driver, dom(driver, "comment_button", owner)):
+        before = dom(page, "panels")
+        if not click(page, dom(page, "comment_button", owner)):
             result["status"] = "unavailable"
             return result
 
         def opened():
-            check_access(driver)
-            newer = [e for e in dom(driver, "panels") if e.id not in before]
+            check_access(page)
+            newer = dom(page, "panels", extra=before)
             return newer[0] if newer else None
         panel = wait_for(opened, args.timeout)
         if panel is None:
@@ -393,10 +428,10 @@ def collect_comments(driver, owner, label, args):
     items = {}
     unchanged = 0
     for _ in range(args.max_scrolls + 1):
-        check_access(driver)
+        check_access(page)
         old = len(items)
         try:
-            for item in dom(driver, "comments", panel):
+            for item in dom(page, "comments", panel):
                 key = item["id"] or (item["author"]["name"], item.get("time_text"), item["content"]["text"], item.get("parent_id"))
                 if key not in items:
                     item["content"] = content_record(item["content"])
@@ -409,9 +444,9 @@ def collect_comments(driver, owner, label, args):
             unchanged = unchanged + 1 if len(items) == old else 0
             if unchanged >= 3:
                 break
-            more = dom(driver, "button", panel, "more_comments")
-            if not click(driver, more):
-                dom(driver, "scroll", panel)
+            more = dom(page, "button", panel, "more_comments")
+            if not click(page, more):
+                dom(page, "scroll", panel)
             time.sleep(args.delay)
         except Exception as exc:
             result["status"] = "partial" if items else "unavailable"
@@ -428,24 +463,24 @@ def collect_comments(driver, owner, label, args):
     return result
 
 
-def fetch_question(driver, url, qid, aid, args):
-    question = open_page(driver, url, args)
-    root = dom(driver, "question_root")
-    if root is not None and click(driver, dom(driver, "button", root, "expand")):
+def fetch_question(page, url, qid, aid, args):
+    question = open_page(page, url, args)
+    root = dom(page, "question_root")
+    if root is not None and click(page, dom(page, "button", root, "expand")):
         time.sleep(args.delay)
-        question = dom(driver, "question") or question
-        root = dom(driver, "question_root")
+        question = dom(page, "question") or question
+        root = dom(page, "question_root")
     if aid:
         ids, answer_status = [aid], "single_answer"
     else:
-        ids, answer_status = collect_answer_ids(driver, args, question)
+        ids, answer_status = collect_answer_ids(page, args, question)
     # Return to the top before opening question comments. This does not use private APIs.
     if not aid:
-        driver.execute_script("window.scrollTo(0, 0);")
-    root = dom(driver, "question_root")
+        page.evaluate("window.scrollTo(0, 0)")
+    root = dom(page, "question_root")
     question["detail"] = content_record(question["detail"])
     # A direct answer URL may not expose the question-level comment action.
-    question["comments"] = collect_comments(driver, root, question["comment_label"], args)
+    question["comments"] = collect_comments(page, root, question["comment_label"], args)
     answers = []
     warnings = []
     if question["comments"]["status"] in {"unavailable", "partial"}:
@@ -454,29 +489,31 @@ def fetch_question(driver, url, qid, aid, args):
         answer_url = f"https://www.zhihu.com/question/{qid}/answer/{answer_id}"
         print(f"[{index}/{len(ids)}] Answer {answer_id}", file=sys.stderr, flush=True)
         try:
-            open_page(driver, answer_url, args)
-            if parse_url(driver.current_url) != (qid, answer_id):
+            open_page(page, answer_url, args)
+            if parse_url(page.url) != (qid, answer_id):
                 raise FetchError("Answer page redirected to another page.")
-            owner = wait_for(lambda: dom(driver, "answer_root", answer_id), args.timeout)
+            owner = wait_for(lambda: dom(page, "answer_root", answer_id), args.timeout)
             if owner is None:
                 raise FetchError("Answer card not found.")
-            if click(driver, dom(driver, "button", owner, "expand")):
+            if click(page, dom(page, "button", owner, "expand")):
                 time.sleep(args.delay)
-                owner = dom(driver, "answer_root", answer_id) or owner
-            answer = dom(driver, "answer", owner)
+                owner = dom(page, "answer_root", answer_id) or owner
+            answer = dom(page, "answer", owner)
             if not answer or not (answer["content"]["text"] or answer["content"]["html"]):
                 raise FetchError("Answer body not found.")
             answer["id"] = answer_id
             answer["url"] = answer_url
             answer["content"] = content_record(answer["content"])
-            answer["comments"] = collect_comments(driver, owner, answer["comment_label"], args)
+            answer["comments"] = collect_comments(page, owner, answer["comment_label"], args)
             if answer["comments"]["status"] in {"unavailable", "partial"}:
                 warnings.append(f"Answer {answer_id} comments: {answer['comments']['status']}")
             answers.append(answer)
+        except AccessRestricted as exc:
+            warnings.append(f"Answer {answer_id}: {exc}")
+            break
         except FetchError as exc:
             warnings.append(f"Answer {answer_id}: {exc}")
-            # Stop if access requires manual login or verification.
-            if "verification" in str(exc) or "redirected" in str(exc):
+            if "redirected" in str(exc):
                 break
         time.sleep(args.delay)
     if len(answers) < len(ids):
@@ -548,14 +585,14 @@ def write_results(data, output_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url", help="Zhihu question or question/answer URL")
-    parser.add_argument("--profile", help="Firefox profile name or directory (default: installed profile)")
+    parser.add_argument("--cdp-port", type=int, default=9222, help="Local browser CDP port (default: 9222)")
+    parser.add_argument("--browser-path", type=Path, help="115 browser executable override")
     parser.add_argument("--output-dir", type=Path, default=Path("data") / "zhihu")
     parser.add_argument("--max-answers", type=int, default=10, help="Maximum answers per question (default: 10)")
     parser.add_argument("--max-comments", type=int, default=30, help="Maximum comments per question/answer; 0 skips comments")
     parser.add_argument("--max-scrolls", type=int, default=12, help="Maximum scroll rounds per list")
     parser.add_argument("--timeout", type=float, default=20, help="Page/element wait timeout in seconds")
     parser.add_argument("--delay", type=float, default=1.2, help="Pause between normal browser actions in seconds")
-    parser.add_argument("--headed", action="store_true", help="Show Firefox instead of headless mode")
     args = parser.parse_args()
     try:
         qid, aid = parse_url(args.url)
@@ -564,56 +601,40 @@ def main():
         parser.error(str(exc))
     if args.max_answers < 1 or args.max_comments < 0 or args.max_scrolls < 1 or args.timeout <= 0 or args.delay < 0.5:
         parser.error("Limits must be positive (comments may be 0); --delay must be at least 0.5 seconds.")
+    if not 1 <= args.cdp_port <= 65535:
+        parser.error("--cdp-port must be between 1 and 65535.")
+    from playwright.sync_api import Error as PlaywrightError, sync_playwright
+
     try:
-        profile = firefox_profile(args.profile)
-    except FetchError as exc:
-        parser.error(str(exc))
-
-    if not (profile / "prefs.js").is_file() and not (profile / "cookies.sqlite").is_file():
-        parser.error(f"Not an initialized Firefox profile: {profile}")
-
-    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache")
-    os.environ.setdefault("SE_CACHE_PATH", str(local / "Selenium"))
-    from selenium import webdriver
-    from selenium.webdriver.firefox.options import Options
-    from selenium.webdriver.firefox.service import Service
-    from selenium.common.exceptions import WebDriverException
-
-    options = Options()
-    if not args.headed:
-        options.add_argument("-headless")
-    print(f"Firefox profile: {profile}", file=sys.stderr)
-    print("Using the existing Firefox profile directly. Close any Firefox instance using this profile first.", file=sys.stderr)
-    options.add_argument("--profile")
-    options.add_argument(str(profile))
-    driver = None
-    try:
-        # geckodriver needs an explicit Marionette port for an in-place profile.
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_socket:
-            port_socket.bind(("127.0.0.1", 0))
-            marionette_port = port_socket.getsockname()[1]
-            service = Service(service_args=["--marionette-port", str(marionette_port)])
-        driver = webdriver.Firefox(options=options, service=service)
-        driver.set_page_load_timeout(args.timeout + 20)
-        data = fetch_question(driver, args.url, qid, aid, args)
-        md, js = write_results(data, args.output_dir.expanduser().resolve())
-        print(f"Markdown: {md}")
-        print(f"JSON: {js}")
-        print(f"Answers: {len(data['answers'])}; status: {data['capture']['answers_status']}")
-        for warning in data["capture"]["warnings"]:
-            print(f"Warning: {warning}", file=sys.stderr)
-        if aid and not data["answers"]:
-            return 1
-        return 0
-    except (FetchError, WebDriverException, OSError) as exc:
+        endpoint = ensure_browser(args)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.connect_over_cdp(endpoint, timeout=args.timeout * 1000)
+            if not browser.contexts:
+                raise FetchError("CDP browser has no default context.")
+            context = browser.contexts[0]
+            page = context.new_page()
+            try:
+                page.set_default_timeout(args.timeout * 1000)
+                data = fetch_question(page, args.url, qid, aid, args)
+                md, js = write_results(data, args.output_dir.expanduser().resolve())
+                print(f"Markdown: {md}")
+                print(f"JSON: {js}")
+                print(f"Answers: {len(data['answers'])}; status: {data['capture']['answers_status']}")
+                for warning in data["capture"]["warnings"]:
+                    print(f"Warning: {warning}", file=sys.stderr)
+                return 1 if aid and not data["answers"] else 0
+            finally:
+                # Close only our own tab (unless it is the final tab). Never close
+                # the existing context or browser.
+                try:
+                    if len(context.pages) > 1:
+                        page.close()
+                except PlaywrightError:
+                    pass
+        # Exiting Playwright disconnects the CDP client, not the browser.
+    except (FetchError, PlaywrightError, OSError, subprocess.SubprocessError) as exc:
         print(f"zhihu-fetch: {exc}", file=sys.stderr)
         return 1
-    finally:
-        if driver is not None:
-            try:
-                driver.quit()
-            except WebDriverException:
-                pass
 
 
 if __name__ == "__main__":
