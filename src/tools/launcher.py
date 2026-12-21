@@ -21,3 +21,7 @@ def youtube_transcribe():
 
 def whisperjav():
     run("whisperjav.py")
+
+
+def zhihu_fetch():
+    run("zhihu_fetch.py")

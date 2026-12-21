@@ -1,6 +1,6 @@
 [project]
 name = "tools"
-version = "0.1.2"
+version = "0.1.3"
 requires-python = ">=3.12"
 dependencies = [
     "rich",
@@ -11,6 +11,7 @@ hello = "tools.hello:main"
 info = "tools.info:main"
 youtube-transcribe = "tools.launcher:youtube_transcribe"
 whisperjav = "tools.launcher:whisperjav"
+zhihu-fetch = "tools.launcher:zhihu_fetch"
 
 [build-system]
 requires = ["setuptools>=61"]
