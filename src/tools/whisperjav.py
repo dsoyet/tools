@@ -22,23 +22,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-local = Path(os.environ["LOCALAPPDATA"])
 
-os.environ.setdefault(
-    "HF_HOME", str(local / "HuggingFace")
-)
-os.environ.setdefault(
-    "HF_HUB_CACHE", str(local / "Whisper" / "models")
-)
-os.environ.setdefault(
-    "XDG_CACHE_HOME", str(local / "Cache")
-)
-os.environ.setdefault(
-    "TORCH_HOME", str(local / "Cache" / "Torch")
-)
-os.environ.setdefault(
-    "MODELSCOPE_CACHE", str(local / "Cache" / "ModelScope")
-)
+def model_cache_env():
+    data_home = os.environ.get("XDG_DATA_HOME")
+    base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    models = base / "models"
+    huggingface = models / "huggingface"
+    return {
+        "HF_HOME": str(huggingface),
+        "HF_HUB_CACHE": str(huggingface / "hub"),
+        "TORCH_HOME": str(models / "torch"),
+        "MODELSCOPE_CACHE": str(models / "modelscope"),
+        # openai-whisper stores its checkpoints in $XDG_CACHE_HOME/whisper.
+        "XDG_CACHE_HOME": str(models / "openai-whisper"),
+    }
 
 
 def main():
@@ -53,12 +50,14 @@ def main():
         write_stack("cu128")
         module = "whisperjav.main"
 
+    env = os.environ.copy()
+    env.update(model_cache_env())
     result = subprocess.run([
         sys.executable,
         "-X", "utf8",
         "-m", module,
         *args,
-    ], check=False)
+    ], env=env, check=False)
 
     raise SystemExit(result.returncode)
 

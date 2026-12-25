@@ -62,8 +62,12 @@ def configure_cuda():
 
 
 def default_model_dir(model):
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    return base / ("FunASR" if model == "sensevoice" else "Whisper") / "models"
+    data_home = os.environ.get("XDG_DATA_HOME")
+    base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    models = base / "models"
+    if model == "sensevoice":
+        return models / "modelscope"
+    return models / "huggingface" / "hub"
 
 
 def download_audio(url, output_root, cookies_from_browser=None):
@@ -171,9 +175,11 @@ def json_default(value):
 
 def transcribe_whisper(args, audio_path, metadata, result_dir):
     # Configure libraries before importing CTranslate2 or Faster-Whisper.
+    os.environ["HF_HUB_CACHE"] = str(args.model_dir)
     dll_handles = configure_cuda()
     import ctranslate2
     from faster_whisper import WhisperModel
+    from faster_whisper.utils import download_model
 
     count = ctranslate2.get_cuda_device_count()
     print(f"Python: {sys.executable}")
@@ -185,8 +191,16 @@ def transcribe_whisper(args, audio_path, metadata, result_dir):
 
     print(f"Audio: {audio_path}")
     print("Loading large-v3 (CUDA/FP16)...", flush=True)
+    try:
+        model_source = download_model(
+            "large-v3",
+            local_files_only=True,
+            cache_dir=str(args.model_dir),
+        )
+    except Exception:
+        model_source = "large-v3"
     model = WhisperModel(
-        "large-v3",
+        model_source,
         device="cuda",
         compute_type="float16",
         download_root=str(args.model_dir),
