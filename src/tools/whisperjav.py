@@ -25,7 +25,9 @@ from pathlib import Path
 
 def model_cache_env():
     data_home = os.environ.get("XDG_DATA_HOME")
-    base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    base = (
+        Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    )
     models = base / "models"
     huggingface = models / "huggingface"
     return {
@@ -52,12 +54,18 @@ def main():
 
     env = os.environ.copy()
     env.update(model_cache_env())
-    result = subprocess.run([
-        sys.executable,
-        "-X", "utf8",
-        "-m", module,
-        *args,
-    ], env=env, check=False)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            "-m",
+            module,
+            *args,
+        ],
+        env=env,
+        check=False,
+    )
 
     raise SystemExit(result.returncode)
 

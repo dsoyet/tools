@@ -3,7 +3,8 @@
 # dependencies = [
 #   "faster-whisper==1.2.1",
 #   "nvidia-cublas-cu12==12.8.4.1",
-#   "nvidia-cudnn-cu12==9.8.0.87",
+#   "nvidia-cudnn-cu12==9.8.0.87; sys_platform == 'win32'",
+#   "nvidia-cudnn-cu12==9.10.2.21; sys_platform == 'linux' and platform_machine == 'x86_64'",
 #   "yt-dlp[default]",
 #   "funasr==1.4.18",
 #   "modelscope",
@@ -20,7 +21,7 @@
 #
 # [[tool.uv.index]]
 # name = "pytorch-cu128"
-# url = "https://download.pytorch.org/whl/cu128"
+# url = "https://mirror.sjtu.edu.cn/pytorch-wheels/cu128/"
 # explicit = true
 # ///
 """Download or transcribe a single audio/video file with Faster-Whisper or SenseVoice."""
@@ -63,7 +64,9 @@ def configure_cuda():
 
 def default_model_dir(model):
     data_home = os.environ.get("XDG_DATA_HOME")
-    base = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    base = (
+        Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
+    )
     models = base / "models"
     if model == "sensevoice":
         return models / "modelscope"
@@ -191,13 +194,14 @@ def transcribe_whisper(args, audio_path, metadata, result_dir):
 
     print(f"Audio: {audio_path}")
     print("Loading large-v3 (CUDA/FP16)...", flush=True)
+    # Any cache-only lookup failure falls back to normal model resolution/download.
     try:
         model_source = download_model(
             "large-v3",
             local_files_only=True,
             cache_dir=str(args.model_dir),
         )
-    except Exception:
+    except Exception:  # noqa: BLE001
         model_source = "large-v3"
     model = WhisperModel(
         model_source,
@@ -262,11 +266,14 @@ def transcribe_sensevoice(args, audio_path, metadata, result_dir):
     os.environ["MODELSCOPE_CACHE"] = str(model_cache)
 
     import torch
+    import torch.version
     from funasr import AutoModel
 
     is_cuda = args.device.startswith("cuda")
     if is_cuda and not torch.cuda.is_available():
-        raise RuntimeError("PyTorch CUDA is unavailable. Check NVIDIA driver and the installed torch wheel.")
+        raise RuntimeError(
+            "PyTorch CUDA is unavailable. Check NVIDIA driver and the installed torch wheel."
+        )
 
     print(f"Python: {sys.executable}", flush=True)
     print(f"Venv: {sys.prefix}", flush=True)
@@ -288,12 +295,17 @@ def transcribe_sensevoice(args, audio_path, metadata, result_dir):
     first_sample = round(args.start * SAMPLE_RATE)
     last_sample = len(full_audio)
     if args.duration is not None:
-        last_sample = min(last_sample, first_sample + round(args.duration * SAMPLE_RATE))
+        last_sample = min(
+            last_sample, first_sample + round(args.duration * SAMPLE_RATE)
+        )
     if first_sample >= last_sample:
         raise ValueError("Requested clip is outside the decoded audio.")
     waveform = full_audio[first_sample:last_sample]
     audio_duration = len(waveform) / SAMPLE_RATE
-    print(f"Audio duration: {audio_duration:.2f} s (clip start {args.start:.2f} s)", flush=True)
+    print(
+        f"Audio duration: {audio_duration:.2f} s (clip start {args.start:.2f} s)",
+        flush=True,
+    )
 
     print("Loading SenseVoice-Small + FSMN-VAD...", flush=True)
     sync()
@@ -338,7 +350,7 @@ def transcribe_sensevoice(args, audio_path, metadata, result_dir):
     txt_path = result_dir / (name + ".sensevoice.txt")
     json_path = result_dir / (name + ".sensevoice.json")
 
-    report = {
+    report: dict[str, object] = {
         **metadata,
         "audio_file": str(audio_path),
         "model": MODEL_ID,
@@ -360,9 +372,11 @@ def transcribe_sensevoice(args, audio_path, metadata, result_dir):
         "raw_results": results,
     }
 
+    accuracy = None
     if args.reference:
         reference = args.reference.read_text(encoding="utf-8-sig")
-        report["accuracy"] = calculate_cer(reference, text)
+        accuracy = calculate_cer(reference, text)
+        report["accuracy"] = accuracy
 
     txt_path.write_text(text + "\n", encoding="utf-8")
     json_path.write_text(
@@ -379,33 +393,62 @@ def transcribe_sensevoice(args, audio_path, metadata, result_dir):
     print(f"RTF:            {inference_time / audio_duration:.4f}")
     if speed is not None:
         print(f"Speed:          {speed:.1f}x real time")
-    if "accuracy" in report:
-        print(f"CER:            {report['accuracy']['cer']:.2%}")
+    if accuracy is not None:
+        print(f"CER:            {accuracy['cer']:.2%}")
     else:
-        print("CER:            not measured (provide a human transcript with --reference)")
+        print(
+            "CER:            not measured (provide a human transcript with --reference)"
+        )
     print(f"TXT: {txt_path}")
     print(f"JSON: {json_path}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", help="YouTube URL or path to a local audio/video file")
-    parser.add_argument("--model", choices=["large-v3", "sensevoice"], default="large-v3",
-                        help="Recognition model (default: large-v3)")
-    parser.add_argument("--language", help="Language code; defaults to auto (large-v3) or zh (sensevoice)")
-    parser.add_argument("--output-dir", type=Path, default=Path("data"),
-                        help="Output root (default: ./data)")
-    parser.add_argument("--model-dir", "--model-cache", type=Path,
-                        help="Persistent model cache (default depends on the selected model)")
-    parser.add_argument("--cookies-from-browser",
-                        help="Optional logged-in browser, e.g. chrome or edge:Profile 1")
+    parser.add_argument(
+        "source", help="YouTube URL or path to a local audio/video file"
+    )
+    parser.add_argument(
+        "--model",
+        choices=["large-v3", "sensevoice"],
+        default="large-v3",
+        help="Recognition model (default: large-v3)",
+    )
+    parser.add_argument(
+        "--language",
+        help="Language code; defaults to auto (large-v3) or zh (sensevoice)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("data"),
+        help="Output root (default: ./data)",
+    )
+    parser.add_argument(
+        "--model-dir",
+        "--model-cache",
+        type=Path,
+        help="Persistent model cache (default depends on the selected model)",
+    )
+    parser.add_argument(
+        "--cookies-from-browser",
+        help="Optional logged-in browser, e.g. chrome or edge:Profile 1",
+    )
     sense = parser.add_argument_group("SenseVoice options")
     sense.add_argument("--device", default="cuda:0", choices=["cuda:0", "cpu"])
-    sense.add_argument("--batch-size-s", type=int, help="VAD batch duration budget (default: 60)")
-    sense.add_argument("--no-timestamps", action="store_true", help="Disable timestamp generation")
-    sense.add_argument("--reference", type=Path, help="Optional human reference TXT for CER")
+    sense.add_argument(
+        "--batch-size-s", type=int, help="VAD batch duration budget (default: 60)"
+    )
+    sense.add_argument(
+        "--no-timestamps", action="store_true", help="Disable timestamp generation"
+    )
+    sense.add_argument(
+        "--reference", type=Path, help="Optional human reference TXT for CER"
+    )
     sense.add_argument("--start", type=float, default=0, help="Clip start in seconds")
-    sense.add_argument("--duration", type=float, help="Optional clip duration in seconds")
+    sense.add_argument(
+        "--duration", type=float, help="Optional clip duration in seconds"
+    )
     args = parser.parse_args()
 
     if args.model == "sensevoice":
@@ -416,13 +459,20 @@ def main():
             parser.error("--start must be nonnegative and --duration must be positive.")
         if args.batch_size_s is not None and args.batch_size_s <= 0:
             parser.error("--batch-size-s must be positive.")
-    elif (args.device != "cuda:0" or args.batch_size_s is not None
-          or args.no_timestamps or args.reference is not None
-          or args.start != 0 or args.duration is not None):
+    elif (
+        args.device != "cuda:0"
+        or args.batch_size_s is not None
+        or args.no_timestamps
+        or args.reference is not None
+        or args.start != 0
+        or args.duration is not None
+    ):
         parser.error("SenseVoice options require --model sensevoice.")
 
     args.output_dir = args.output_dir.expanduser().resolve()
-    args.model_dir = (args.model_dir or default_model_dir(args.model)).expanduser().resolve()
+    args.model_dir = (
+        (args.model_dir or default_model_dir(args.model)).expanduser().resolve()
+    )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.model_dir.mkdir(parents=True, exist_ok=True)
 

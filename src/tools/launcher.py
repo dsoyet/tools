@@ -11,13 +11,18 @@ def run(script):
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
 
-    raise SystemExit(subprocess.call([
-        "uv",
-        "run",
-        "--script",
-        str(path),
-        *sys.argv[1:],
-    ], env=env))
+    raise SystemExit(
+        subprocess.call(
+            [
+                "uv",
+                "run",
+                "--script",
+                str(path),
+                *sys.argv[1:],
+            ],
+            env=env,
+        )
+    )
 
 
 def youtube_transcribe():

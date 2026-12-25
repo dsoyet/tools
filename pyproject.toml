@@ -16,3 +16,7 @@ zhihu-fetch = "tools.launcher:zhihu_fetch"
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
+
+[tool.ty.project-manager]
+project = "uv"
+script = "uv"
