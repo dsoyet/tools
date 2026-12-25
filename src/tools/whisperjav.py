@@ -18,8 +18,8 @@
 # ///
 
 import os
-import sys
 import subprocess
+import sys
 from pathlib import Path
 
 local = Path(os.environ["LOCALAPPDATA"])
@@ -58,7 +58,7 @@ def main():
         "-X", "utf8",
         "-m", module,
         *args,
-    ])
+    ], check=False)
 
     raise SystemExit(result.returncode)
 

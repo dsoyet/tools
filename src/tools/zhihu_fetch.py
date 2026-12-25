@@ -5,15 +5,15 @@
 """Collect Zhihu questions, answers and comments through headless 115 browser CDP."""
 
 import argparse
-from datetime import datetime, timezone
-from html.parser import HTMLParser
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import ProxyHandler, build_opener
@@ -153,7 +153,7 @@ def ensure_browser(args):
         raise FetchError("115 is already running without the requested CDP port. Exit it normally and retry.")
     print(f"Starting headless 115 browser: {exe}", file=sys.stderr)
     print(f"Using existing user data: {data_dir} (Default)", file=sys.stderr)
-    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
