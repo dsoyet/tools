@@ -35,11 +35,21 @@ import sys
 import sysconfig
 import time
 import unicodedata
+from contextlib import contextmanager
 from io import TextIOWrapper
 from pathlib import Path
+from urllib.parse import urlsplit
 
 MODEL_ID = "iic/SenseVoiceSmall"
 SAMPLE_RATE = 16000
+
+
+@contextmanager
+def timed_stage(label):
+    print(f"{label}...", flush=True)
+    start = time.perf_counter()
+    yield
+    print(f"{label}: {time.perf_counter() - start:.2f} s", flush=True)
 
 
 def configure_cuda():
@@ -74,6 +84,26 @@ def default_model_dir(model):
     return models / "huggingface" / "hub"
 
 
+def browser_cookies(url, browser_spec):
+    if browser_spec is not None:
+        if not browser_spec:
+            return None
+        browser, _, profile = browser_spec.partition(":")
+        return browser, profile or None
+
+    local = os.environ.get("LOCALAPPDATA")
+    host = urlsplit(url).hostname or ""
+    if (
+        os.name == "nt"
+        and local
+        and (host in {"youtu.be", "youtube.com"} or host.endswith(".youtube.com"))
+    ):
+        profile = Path(local) / "115Chrome" / "User Data" / "Default"
+        if profile.is_dir():
+            return "chrome", str(profile)
+    return None
+
+
 def download_audio(url, output_root, cookies_from_browser=None):
     from yt_dlp import YoutubeDL
 
@@ -84,9 +114,9 @@ def download_audio(url, output_root, cookies_from_browser=None):
         "windowsfilenames": True,
         "concurrent_fragment_downloads": 16,
     }
-    if cookies_from_browser:
-        browser, separator, profile = cookies_from_browser.partition(":")
-        options["cookiesfrombrowser"] = (browser, profile if separator else None)
+    cookies = browser_cookies(url, cookies_from_browser)
+    if cookies:
+        options["cookiesfrombrowser"] = cookies
 
     with YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=True)
@@ -120,9 +150,12 @@ def timestamp(seconds):
 
 def decode_audio(path):
     """Decode original WAV/M4A/WebM/etc to mono 16 kHz float32 using PyAV."""
-    import av
-    import numpy as np
+    with timed_stage("Importing PyAV and NumPy"):
+        import av
+        import numpy as np
 
+    print(f"Decoding: {path}", flush=True)
+    start = time.perf_counter()
     chunks = []
     resampler = av.AudioResampler(format="fltp", layout="mono", rate=SAMPLE_RATE)
     with av.open(str(path)) as container:
@@ -137,7 +170,8 @@ def decode_audio(path):
             chunks.append(output.to_ndarray().reshape(-1))
     if not chunks:
         raise ValueError("No audio samples decoded.")
-    return np.ascontiguousarray(np.concatenate(chunks), dtype=np.float32)
+    waveform = np.ascontiguousarray(np.concatenate(chunks), dtype=np.float32)
+    return waveform, time.perf_counter() - start
 
 
 def clean_text(text):
@@ -181,9 +215,11 @@ def transcribe_whisper(args, audio_path, metadata, result_dir):
     # Configure libraries before importing CTranslate2 or Faster-Whisper.
     os.environ["HF_HUB_CACHE"] = str(args.model_dir)
     dll_handles = configure_cuda()
-    import ctranslate2
-    from faster_whisper import WhisperModel
-    from faster_whisper.utils import download_model
+    with timed_stage("Importing CTranslate2 and Faster-Whisper"):
+        import ctranslate2
+        from faster_whisper import WhisperModel
+        from faster_whisper.audio import decode_audio as decode_whisper
+        from faster_whisper.utils import download_model
 
     count = ctranslate2.get_cuda_device_count()
     print(f"Python: {sys.executable}")
@@ -195,6 +231,7 @@ def transcribe_whisper(args, audio_path, metadata, result_dir):
 
     print(f"Audio: {audio_path}")
     print("Loading large-v3 (CUDA/FP16)...", flush=True)
+    start = time.perf_counter()
     # Any cache-only lookup failure falls back to normal model resolution/download.
     try:
         model_source = download_model(
@@ -211,10 +248,17 @@ def transcribe_whisper(args, audio_path, metadata, result_dir):
         download_root=str(args.model_dir),
     )
 
-    print("Transcribing...", flush=True)
+    print(
+        f"Model loading: {time.perf_counter() - start:.2f} s ({model.model.device})",
+        flush=True,
+    )
     start = time.perf_counter()
+    with timed_stage("Decoding audio"):
+        audio = decode_whisper(str(audio_path), sampling_rate=SAMPLE_RATE)
+    print("Transcribing...", flush=True)
+    inference_start = time.perf_counter()
     segments, info = model.transcribe(
-        str(audio_path),
+        audio,
         language=None if args.language == "auto" else args.language,
         beam_size=5,
         vad_filter=True,
@@ -231,6 +275,7 @@ def transcribe_whisper(args, audio_path, metadata, result_dir):
         print(line, flush=True)
 
     elapsed = time.perf_counter() - start
+    print(f"Inference: {time.perf_counter() - inference_start:.2f} s", flush=True)
     txt_path = result_dir / "transcript.txt"
     json_path = result_dir / "transcript.json"
 
@@ -266,9 +311,11 @@ def transcribe_sensevoice(args, audio_path, metadata, result_dir):
     model_cache.mkdir(parents=True, exist_ok=True)
     os.environ["MODELSCOPE_CACHE"] = str(model_cache)
 
-    import torch
-    import torch.version
-    from funasr import AutoModel
+    with timed_stage("Importing PyTorch"):
+        import torch
+        import torch.version
+    with timed_stage("Importing FunASR"):
+        from funasr import AutoModel
 
     is_cuda = args.device.startswith("cuda")
     if is_cuda and not torch.cuda.is_available():
@@ -289,10 +336,8 @@ def transcribe_sensevoice(args, audio_path, metadata, result_dir):
             torch.cuda.synchronize()
 
     # Decode before measuring generation; report decoding separately.
-    print(f"Decoding: {audio_path}", flush=True)
-    start = time.perf_counter()
-    full_audio = decode_audio(audio_path)
-    decode_time = time.perf_counter() - start
+    full_audio, decode_time = decode_audio(audio_path)
+    print(f"Audio decoding: {decode_time:.2f} s", flush=True)
     first_sample = round(args.start * SAMPLE_RATE)
     last_sample = len(full_audio)
     if args.duration is not None:
@@ -321,9 +366,14 @@ def transcribe_sensevoice(args, audio_path, metadata, result_dir):
     )
     sync()
     load_time = time.perf_counter() - start
+    print(f"Model loading: {load_time:.2f} s", flush=True)
+    for name, module in (("SenseVoice", model.model), ("FSMN-VAD", model.vad_model)):
+        device = next(module.parameters()).device
+        print(f"{name} device: {device}", flush=True)
+        if device != torch.device(args.device):
+            raise RuntimeError(f"Expected {name} on {args.device}, got {device}")
 
     print("Transcribing...", flush=True)
-    sync()
     start = time.perf_counter()
     results = model.generate(
         input=waveform,
@@ -338,6 +388,7 @@ def transcribe_sensevoice(args, audio_path, metadata, result_dir):
     )
     sync()
     inference_time = time.perf_counter() - start
+    print(f"Inference: {inference_time:.2f} s", flush=True)
 
     if not isinstance(results, list) or not results or not isinstance(results[0], dict):
         raise RuntimeError(f"Unexpected SenseVoice output: {results!r}")
@@ -431,9 +482,17 @@ def main():
         type=Path,
         help="Persistent model cache (default depends on the selected model)",
     )
-    parser.add_argument(
+    cookies = parser.add_mutually_exclusive_group()
+    cookies.add_argument(
         "--cookies-from-browser",
-        help="Optional logged-in browser, e.g. chrome or edge:Profile 1",
+        help="Browser[:profile] for downloads (default: 115 on Windows for YouTube if present)",
+    )
+    cookies.add_argument(
+        "--no-cookies",
+        dest="cookies_from_browser",
+        action="store_const",
+        const="",
+        help="Disable browser cookies for downloads",
     )
     sense = parser.add_argument_group("SenseVoice options")
     sense.add_argument("--device", default="cuda:0", choices=["cuda:0", "cpu"])

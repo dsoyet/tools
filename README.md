@@ -19,20 +19,26 @@ uv run https://raw.githubusercontent.com/dsoyet/tools/main/zhihu-fetch.py --help
 
 转写模型默认按来源缓存在 `$XDG_DATA_HOME/models`，未设置时使用 `~/.local/share/models`。`youtube-transcribe` 可通过 `--model-dir` 或 `--model-cache` 指定目录。
 
+在 Windows 上下载 YouTube 音频时，`youtube-transcribe.py` 默认通过 yt-dlp 的 Chrome 兼容接口读取 115 浏览器的 `%LOCALAPPDATA%\115Chrome\User Data\Default`。目录不存在时默认不使用 Cookie。可用 `--cookies-from-browser edge` 或 `--cookies-from-browser "chrome:Profile 1"` 指定其他浏览器或配置，也可用 `--no-cookies` 禁用。本地文件转写不读取 Cookie。
+
 ## 手动集成测试
 
-安装 [Task](https://taskfile.dev/) 后，在仓库根目录运行。将 `--` 后的示例路径、URL 或问题 ID 换成自己的输入。任务会实际执行转写或抓取，可能下载模型或媒体。
+安装 [Task](https://taskfile.dev/) 后，在仓库根目录运行。任务会实际执行转写或抓取，可能下载模型或媒体。`test:whisper` 和 `test:sensevoice` 默认使用 `https://youtu.be/r_XacvWPXZc`。可在 `--` 后直接传选项，或将替代路径、URL 或问题 ID 放在选项前。
 
 ```sh
-task test:whisper -- "path/to/audio file.wav"
-task test:sensevoice -- "https://www.youtube.com/watch?v=VIDEO_ID" --device cpu --duration 60
+task test:sensevoice
+task test:sensevoice -- --duration 60 --no-cookies
+task test:whisper
+task test:whisper -- "data/sensevoice/r_XacvWPXZc/audio.webm"
 task test:whisperjav -- "path/to/video.mp4" --mode fast
 task test:zhihu
 task test:zhihu -- --max-answers 5
 task test:zhihu -- 12345678 --max-answers 2
 ```
 
-可在输入后追加原工具的选项来覆盖默认值。结果默认写入 `data/<任务名>/`（如 `data/whisper/`），Git 忽略整个 `data/` 目录。
+结果默认写入 `data/<任务名>/`（如 `data/whisper/`），Git 忽略整个 `data/` 目录。两个转写任务的下载目录独立。要复用已有音频，可像上例一样直接传入实际文件路径，跳过 YouTube 访问。
+
+转写时会显示依赖导入、音频解码、模型加载和推理耗时。SenseVoice 会分别报告识别模型和语音活动检测模型的实际设备。首次加载可能包含模型下载。
 
 | 任务 | 支持的输入 | 默认参数 |
 | --- | --- | --- |
