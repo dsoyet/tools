@@ -21,7 +21,7 @@
 #
 # [[tool.uv.index]]
 # name = "pytorch-cu128"
-# url = "https://mirror.sjtu.edu.cn/pytorch-wheels/cu128/"
+# url = "https://download.pytorch.org/whl/cu128"
 # explicit = true
 # ///
 """Download or transcribe a single audio/video file with Faster-Whisper or SenseVoice."""
