@@ -248,6 +248,8 @@ class CDP:
         self.target = None
         self.session = None
         self.document_denied = None
+        self.initial_document = None
+        self.pending_403 = False
 
     def send(self, method, params=None, session=None, timeout=None):
         self.seq += 1
@@ -277,12 +279,24 @@ class CDP:
             ):
                 params = reply.get("params", {})
                 response = params.get("response", {})
+                url = response.get("url", "")
                 if (
-                    params.get("type") == "Document"
-                    and urlsplit(response.get("url", "")).hostname == "www.zhihu.com"
-                    and response.get("status") in {401, 403, 429}
+                    params.get("type") != "Document"
+                    or urlsplit(url).hostname != "www.zhihu.com"
                 ):
-                    self.document_denied = int(response["status"])
+                    continue
+                status = response.get("status")
+                if (params.get("frameId"), url) == self.initial_document:
+                    # The browser can replace an initial 403 with a 200 on its
+                    # own. Wait only for this exact main document, never retry.
+                    if status == 403 and not self.pending_403:
+                        self.pending_403 = True
+                        continue
+                    self.initial_document = None
+                    if status == 200:
+                        self.pending_403 = False
+                if status in {401, 403, 429}:
+                    self.document_denied = int(status)
 
     def check_document(self):
         if self.document_denied:
@@ -303,6 +317,9 @@ class CDP:
 
     def navigate(self, url):
         self.document_denied = None
+        tree = self.send("Page.getFrameTree", session=self.session)["frameTree"]
+        self.initial_document = (tree["frame"]["id"], url)
+        self.pending_403 = False
         result = self.send("Page.navigate", {"url": url}, self.session)
         if result.get("errorText"):
             raise CDPError(f"Page navigation failed: {result['errorText']}")
@@ -424,7 +441,7 @@ def open_page(cdp, url, args):
             raise AccessRestricted(
                 "Zhihu is showing an access restriction or verification page."
             )
-        if last.get("ready") == "loading":
+        if cdp.pending_403 or last.get("ready") == "loading":
             return None
         try:
             actual = parse_url(last.get("url", ""))
@@ -442,6 +459,8 @@ def open_page(cdp, url, args):
 
     result = wait_for(ready, args.timeout)
     if not result:
+        if cdp.pending_403:
+            raise AccessRestricted("Zhihu page denied access (HTTP 403).")
         raise FetchError(
             f"Cannot identify the requested page; URL={last.get('url')!r}, title={last.get('title')!r}."
         )

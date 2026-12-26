@@ -19,4 +19,6 @@ tasks:
   test:zhihu:
     desc: Fetch a Zhihu question or answer by question ID or URL
     cmds:
-      - uv run zhihu-fetch.py --max-answers 1 --max-comments 0 --output-dir data/zhihu {{.CLI_ARGS}}
+      - >-
+        uv run zhihu-fetch.py --max-answers 3 --max-comments 0 --output-dir data/zhihu
+        {{if or (not .CLI_ARGS) (hasPrefix "-" .CLI_ARGS)}}639562113 {{end}}{{.CLI_ARGS}}

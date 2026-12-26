@@ -27,7 +27,9 @@ uv run https://raw.githubusercontent.com/dsoyet/tools/main/zhihu-fetch.py --help
 task test:whisper -- "path/to/audio file.wav"
 task test:sensevoice -- "https://www.youtube.com/watch?v=VIDEO_ID" --device cpu --duration 60
 task test:whisperjav -- "path/to/video.mp4" --mode fast
-task test:zhihu -- 12345678 --max-answers 3
+task test:zhihu
+task test:zhihu -- --max-answers 5
+task test:zhihu -- 12345678 --max-answers 2
 ```
 
 可在输入后追加原工具的选项来覆盖默认值。结果默认写入 `data/<任务名>/`（如 `data/whisper/`），Git 忽略整个 `data/` 目录。
@@ -37,7 +39,7 @@ task test:zhihu -- 12345678 --max-answers 3
 | `test:whisper` | 本地音视频或 YouTube URL | large-v3，自动检测语言，需要 CUDA |
 | `test:sensevoice` | 本地音视频或 YouTube URL | 中文，使用 `cuda:0`，转写全长 |
 | `test:whisperjav` | 本地音视频 | 日语，`balanced` 模式，输出 SRT |
-| `test:zhihu` | 知乎问题 ID、问题或回答 URL | 最多 1 条回答，跳过评论 |
+| `test:zhihu` | 可选的问题 ID、问题或回答 URL，放在选项前 | 问题 `639562113`，最多 3 条回答，跳过评论 |
 
 ## 开发检查
 
