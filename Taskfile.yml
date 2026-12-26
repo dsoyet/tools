@@ -19,9 +19,18 @@ tasks:
         {{if or (not .CLI_ARGS) (hasPrefix "-" .CLI_ARGS)}}{{.YOUTUBE_SAMPLE}} {{end}}{{.CLI_ARGS}}
 
   test:whisperjav:
-    desc: Generate subtitles for local media with WhisperJAV
+    desc: Generate Japanese subtitles with Cohere Transcribe 2 and Qwen3-ASR
     cmds:
-      - uv run whisperjav.py --mode balanced --language japanese --output-dir data/whisperjav {{.CLI_ARGS}}
+      - >-
+        uv run whisperjav.py --ensemble --language japanese --output-dir data/whisperjav
+        --pass1-pipeline cohere-crispasr --pass1-model cohere-transcribe-2-f16
+        --pass1-sensitivity balanced --pass1-scene-detector semantic
+        --pass1-speech-segmenter firered-vad --pass1-vad-threshold 0.45
+        --pass1-word-timestamps aligner
+        --pass2-pipeline qwen --pass2-sensitivity aggressive
+        --pass2-scene-detector semantic --pass2-speech-segmenter firered-vad
+        --merge-strategy pass1_primary
+        {{if or (not .CLI_ARGS) (hasPrefix "-" .CLI_ARGS)}}'D:\Copy\13dsvr01923_1_8k_180_LR.mp4' {{end}}{{.CLI_ARGS}}
 
   test:zhihu:
     desc: Fetch a Zhihu question or answer by question ID or URL

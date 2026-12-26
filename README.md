@@ -30,7 +30,9 @@ task test:sensevoice
 task test:sensevoice -- --duration 60 --no-cookies
 task test:whisper
 task test:whisper -- "data/sensevoice/r_XacvWPXZc/audio.webm"
-task test:whisperjav -- "path/to/video.mp4" --mode fast
+task test:whisperjav
+task test:whisperjav -- --pass1-vad-threshold 0.5
+task test:whisperjav -- "path/to/video.mp4" --pass2-sensitivity balanced
 task test:zhihu
 task test:zhihu -- --max-answers 5
 task test:zhihu -- 12345678 --max-answers 2
@@ -44,8 +46,15 @@ task test:zhihu -- 12345678 --max-answers 2
 | --- | --- | --- |
 | `test:whisper` | 本地音视频或 YouTube URL | large-v3，自动检测语言，需要 CUDA |
 | `test:sensevoice` | 本地音视频或 YouTube URL | 中文，使用 `cuda:0`，转写全长 |
-| `test:whisperjav` | 本地音视频 | 日语，`balanced` 模式，输出 SRT |
+| `test:whisperjav` | 本地音视频，默认 `D:\Copy\13dsvr01923_1_8k_180_LR.mp4` | 日语双通道，按 `pass1_primary` 合并，输出 SRT |
 | `test:zhihu` | 可选的问题 ID、问题或回答 URL，放在选项前 | 问题 `639562113`，最多 3 条回答，跳过评论 |
+
+`test:whisperjav` 使用 WhisperJAV v1.10.4 的 `--ensemble`。两个通道均使用 `semantic` 场景检测和 FireRedVAD（`firered-vad`）。
+
+- 主通道使用 Cohere Transcribe 2 FP16（`cohere-crispasr`，`cohere-transcribe-2-f16`），灵敏度为 `balanced`，VAD 阈值为 `0.45`，通过 `--pass1-word-timestamps aligner` 启用对齐。
+- 副通道使用 Qwen3-ASR（`qwen`），灵敏度为 `aggressive`。
+
+这些默认值仅适用于测试任务。首次运行可能需要下载多个模型，后续运行沿用现有缓存。
 
 ## 开发检查
 
