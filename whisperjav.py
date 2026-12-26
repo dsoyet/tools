@@ -47,16 +47,22 @@ def main():
         module = "whisperjav.translate.cli"
         args = args[1:]
     else:
+        # Keep this script from shadowing the installed whisperjav package.
+        if not sys.flags.safe_path:
+            sys.path.pop(0)
         from whisperjav.installer.cublas12 import write_stack
 
         write_stack("cu128")
         module = "whisperjav.main"
 
     env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     env.update(model_cache_env())
     result = subprocess.run(
         [
             sys.executable,
+            "-P",
             "-X",
             "utf8",
             "-m",

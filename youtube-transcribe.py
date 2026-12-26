@@ -35,6 +35,7 @@ import sys
 import sysconfig
 import time
 import unicodedata
+from io import TextIOWrapper
 from pathlib import Path
 
 MODEL_ID = "iic/SenseVoiceSmall"
@@ -496,4 +497,10 @@ def main():
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("PYTHONUTF8", "1")
+    if "PYTHONIOENCODING" not in os.environ:
+        os.environ["PYTHONIOENCODING"] = "utf-8"
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            if isinstance(stream, TextIOWrapper):
+                stream.reconfigure(encoding="utf-8", errors=stream.errors)
     main()

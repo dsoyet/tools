@@ -3,14 +3,5 @@
     "Python": {
       "language_servers": ["ty", "ruff"]
     }
-  },
-  "lsp": {
-    "ty": {
-      "initialization_options": {
-        "experimental": {
-          "useUv": "on"
-        }
-      }
-    }
   }
 }

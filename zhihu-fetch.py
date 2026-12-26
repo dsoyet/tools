@@ -13,6 +13,7 @@ import sys
 import time
 from datetime import UTC, datetime
 from html.parser import HTMLParser
+from io import TextIOWrapper
 from pathlib import Path
 from typing import ClassVar
 from urllib.error import HTTPError, URLError
@@ -1049,4 +1050,10 @@ def main():
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("PYTHONUTF8", "1")
+    if "PYTHONIOENCODING" not in os.environ:
+        os.environ["PYTHONIOENCODING"] = "utf-8"
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            if isinstance(stream, TextIOWrapper):
+                stream.reconfigure(encoding="utf-8", errors=stream.errors)
     raise SystemExit(main())
