@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.13,<3.14"
 # dependencies = [
-#   "whisperjav[cli,qwen,translate,whisperseg,cu128] @ git+https://github.com/meizhong986/WhisperJAV.git@v1.10.4",
+#   "whisperjav[cli,qwen,translate,whisperseg,cu128] @ git+https://github.com/dsoyet/WhisperJAV.git@3af7dda3a714537a4f41ad4003204bee696d3f9b",
 #   "torch==2.11.0+cu128",
 #   "torchaudio==2.11.0+cu128",
 #   "transformers==5.20.1",
