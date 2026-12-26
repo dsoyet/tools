@@ -1,0 +1,22 @@
+version: '3'
+
+tasks:
+  test:whisper:
+    desc: Transcribe a local file or YouTube URL with Whisper large-v3
+    cmds:
+      - uv run youtube-transcribe.py --model large-v3 --language auto --output-dir data/whisper {{.CLI_ARGS}}
+
+  test:sensevoice:
+    desc: Transcribe a local file or YouTube URL with SenseVoice
+    cmds:
+      - uv run youtube-transcribe.py --model sensevoice --language zh --output-dir data/sensevoice {{.CLI_ARGS}}
+
+  test:whisperjav:
+    desc: Generate subtitles for local media with WhisperJAV
+    cmds:
+      - uv run whisperjav.py --mode balanced --language japanese --output-dir data/whisperjav {{.CLI_ARGS}}
+
+  test:zhihu:
+    desc: Fetch a Zhihu question or answer by question ID or URL
+    cmds:
+      - uv run zhihu-fetch.py --max-answers 1 --max-comments 0 --output-dir data/zhihu {{.CLI_ARGS}}
